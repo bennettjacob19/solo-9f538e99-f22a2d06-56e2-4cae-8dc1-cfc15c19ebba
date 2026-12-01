@@ -1,0 +1,17 @@
+# Keep the Docker build context small and avoid shipping host artifacts.
+# (The Dockerfile and compose file are read from the host by the client and
+#  are not needed inside the image; only the paths the Dockerfile COPYs matter.)
+.venv/
+venv/
+**__pycache__/
+*.py[cod]
+.pytest_cache/
+.git/
+data/
+*.db
+*.db-wal
+*.db-shm
+# Test/verification tooling is not needed in the runtime image.
+tests/
+scripts/
+requirements-dev.txt

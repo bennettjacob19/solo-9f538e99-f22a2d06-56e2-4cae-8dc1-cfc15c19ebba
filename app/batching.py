@@ -16,9 +16,14 @@ from __future__ import annotations
 import hashlib
 import random
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PIL import Image, UnidentifiedImageError
+
+if TYPE_CHECKING:
+    from .image_cache import ImageCache
 
 # Fixed output geometry so the training side gets uniform tensors.
 CROP_SIZE = 224
@@ -27,6 +32,10 @@ CROP_SIZE = 224
 PNG_SAVE_KWARGS: dict[str, object] = {"compress_level": 6, "optimize": False}
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
+
+# Exceptions that mean "this file is not a usable image": the batch engine
+# collects the offending filenames and reports them via BadImageError.
+DECODE_ERRORS = (UnidentifiedImageError, OSError, ValueError)
 
 
 class BadImageError(Exception):
@@ -97,17 +106,30 @@ def _crop_rng(seed: int, batch_idx: int, index: int) -> random.Random:
     return random.Random(f"crop:{seed}:{batch_idx}:{index}")
 
 
-def _load_and_crop(path: Path, left: int, top: int) -> bytes:
-    """Decode the image, crop, and re-encode to deterministic PNG bytes."""
+def decode_original_rgb(path: Path) -> tuple[int, int, bytes]:
+    """Decode an original image to ``(width, height, raw RGB bytes)``.
+
+    This is the same fixed decode sequence the engine always used
+    (``Image.open`` -> ``load()`` -> ``convert("RGB")``).  The raw RGB
+    payload is what the shared cache retains and accounts for; every crop
+    reconstructs an independent ``PIL.Image`` from those bytes, so worker
+    threads never mutate a shared image object.
+    """
     with Image.open(path) as im:
         im.load()  # force decode now so corrupt files raise here
-        im = im.convert("RGB")
-        cropped = im.crop((left, top, left + CROP_SIZE, top + CROP_SIZE))
-        from io import BytesIO
+        rgb = im.convert("RGB")
+        return rgb.width, rgb.height, rgb.tobytes()
 
-        buf = BytesIO()
-        cropped.save(buf, format="PNG", **PNG_SAVE_KWARGS)
-        return buf.getvalue()
+
+def crop_rgb_to_png(
+    rgb: bytes, width: int, height: int, left: int, top: int
+) -> bytes:
+    """Crop the pinned 224x224 box from raw RGB and encode deterministic PNG."""
+    original = Image.frombytes("RGB", (width, height), rgb)
+    cropped = original.crop((left, top, left + CROP_SIZE, top + CROP_SIZE))
+    buf = BytesIO()
+    cropped.save(buf, format="PNG", **PNG_SAVE_KWARGS)
+    return buf.getvalue()
 
 
 def build_batch(
@@ -117,8 +139,14 @@ def build_batch(
     batch_size: int,
     batch_idx: int,
     build_delay: float = 0.0,
+    cache: ImageCache | None = None,
 ) -> BatchResult:
     """Build one batch deterministically.
+
+    When ``cache`` is given, original images are decoded through the shared
+    :class:`~app.image_cache.ImageCache` (cross-batch reuse and single-flight
+    coalescing); otherwise every image is decoded directly, which is the
+    pre-optimization behaviour and remains byte-identical.
 
     Raises :class:`BadImageError` (with all bad filenames in the batch)
     instead of returning partial data. The caller is expected to retry the
@@ -141,10 +169,13 @@ def build_batch(
         path = files[file_idx]
         rng = _crop_rng(seed, batch_idx, index)
         try:
-            with Image.open(path) as probe:
-                probe.load()
-                width, height = probe.size
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            if cache is not None:
+                width, height, rgb = cache.load_rgb(path)
+            else:
+                width, height, rgb = decode_original_rgb(path)
+        except DECODE_ERRORS:
+            # Corrupt/truncated/unsupported file (or a file that vanished):
+            # report the basename; the batch is retried after repair.
             bad.append(path.name)
             continue
         if width < CROP_SIZE or height < CROP_SIZE:
@@ -153,8 +184,8 @@ def build_batch(
         left = rng.randrange(0, width - CROP_SIZE + 1)
         top = rng.randrange(0, height - CROP_SIZE + 1)
         try:
-            png = _load_and_crop(path, left, top)
-        except (UnidentifiedImageError, OSError, ValueError):
+            png = crop_rgb_to_png(rgb, width, height, left, top)
+        except DECODE_ERRORS:
             bad.append(path.name)
             continue
         items.append(

@@ -26,12 +26,35 @@ from pydantic import BaseModel, Field
 
 from .batching import BadImageError
 from .db import Store
+from .image_cache import DEFAULT_CACHE_MAX_BYTES
 from .prefetch import ManifestMismatchError, PrefetchManager
 
 IMAGE_DIR = Path(os.environ.get("IMAGE_DIR", "/data/samples"))
 DB_PATH = Path(os.environ.get("DB_PATH", "/data/progress.db"))
 # Test-only hook: seconds of artificial work per batch build.
 BUILD_DELAY = float(os.environ.get("BUILD_DELAY", "0"))
+# Cap for the service-wide decoded-original cache, counted in RGB pixel bytes
+# (width * height * 3 per retained original). 0 disables retention (concurrent
+# identical decodes are still coalesced in-flight); oversized originals are
+# always built and released immediately.
+def _cache_max_bytes() -> int:
+    raw = (
+        os.environ.get("IMAGE_CACHE_MAX_BYTES")
+        or os.environ.get("CACHE_MAX_BYTES")
+        or str(DEFAULT_CACHE_MAX_BYTES)
+    )
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"invalid image cache byte limit {raw!r}: expected a non-negative integer"
+        ) from exc
+    if value < 0:
+        raise RuntimeError("IMAGE_CACHE_MAX_BYTES must be a non-negative integer")
+    return value
+
+
+CACHE_MAX_BYTES = _cache_max_bytes()
 
 
 class SessionCreate(BaseModel):
@@ -81,7 +104,9 @@ manager: PrefetchManager | None = None
 async def lifespan(app: FastAPI):
     global manager
     store = Store(DB_PATH)
-    manager = PrefetchManager(store, IMAGE_DIR, build_delay=BUILD_DELAY)
+    manager = PrefetchManager(
+        store, IMAGE_DIR, build_delay=BUILD_DELAY, cache_max_bytes=CACHE_MAX_BYTES
+    )
     try:
         manager.restore()
     except ManifestMismatchError as exc:
@@ -248,4 +273,13 @@ def debug_session(session_id: str) -> dict:
     info = _mgr().debug_slots(session_id)
     if info is None:
         raise HTTPException(404, f"unknown session: {session_id}")
-    return {"session_id": session_id, "max_workers": 2, **info}
+    cache_stats = info["image_cache"]
+    return {
+        "session_id": session_id,
+        "max_workers": 2,
+        **info,
+        # The two service-global metrics requested for inspection are also
+        # mirrored at top level; the full counters live under image_cache.
+        "decode_attempts": cache_stats["decode_attempts"],
+        "cache_bytes": cache_stats["cache_bytes"],
+    }

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 
 from .batching import BatchResult, build_batch, manifest_hex, total_batches
 from .db import Store
+from .image_cache import DEFAULT_CACHE_MAX_BYTES, ImageCache
 
 MAX_WORKERS = 2
 PREFETCH_AHEAD = 1  # current batch + one batch ahead
@@ -73,15 +74,30 @@ class _SessionState:
 
 
 class PrefetchManager:
-    def __init__(self, store: Store, image_dir, build_delay: float = 0.0):
+    def __init__(
+        self,
+        store: Store,
+        image_dir,
+        build_delay: float = 0.0,
+        cache_max_bytes: int = DEFAULT_CACHE_MAX_BYTES,
+        image_cache: ImageCache | None = None,
+    ):
         self._store = store
         self._image_dir = image_dir
         self._build_delay = build_delay
+        # One process-wide decoded-original cache shared by every session and
+        # both batch worker threads (reuse + single-flight coalescing).
+        self._image_cache = image_cache or ImageCache(max_bytes=cache_max_bytes)
         self._pool = ThreadPoolExecutor(
             max_workers=MAX_WORKERS, thread_name_prefix="batch-worker"
         )
         self._sessions: dict[str, _SessionState] = {}
         self._table_lock = threading.Lock()
+
+    @property
+    def image_cache(self) -> ImageCache:
+        """The service-wide original-image cache (also exposed via /debug)."""
+        return self._image_cache
 
     # ------------------------------------------------------------------ setup
 
@@ -159,6 +175,7 @@ class PrefetchManager:
             batch_size=meta.batch_size,
             batch_idx=idx,
             build_delay=self._build_delay,
+            cache=self._image_cache,
         )
         state.slots[idx] = future
         return future
@@ -215,7 +232,12 @@ class PrefetchManager:
         return status, new_next
 
     def debug_slots(self, session_id: str) -> dict | None:
-        """Inspect prefetch state (used by the test suite and /debug)."""
+        """Inspect prefetch state (used by the test suite and /debug).
+
+        The ``image_cache`` block is service-global: one cache is shared by
+        all sessions and both workers, so its decode/cache counters reflect
+        the whole process rather than this session.
+        """
         state = self._sessions.get(session_id)
         if state is None:
             return None
@@ -235,4 +257,5 @@ class PrefetchManager:
                 "next_batch": state.meta.next_batch,
                 "total_batches": state.meta.total,
                 "slots": slots,
+                "image_cache": self._image_cache.stats(),
             }

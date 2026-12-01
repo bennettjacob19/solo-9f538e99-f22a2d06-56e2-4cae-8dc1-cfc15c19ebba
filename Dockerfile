@@ -3,7 +3,8 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     IMAGE_DIR=/data/samples \
-    DB_PATH=/data/progress.db
+    DB_PATH=/data/progress.db \
+    IMAGE_CACHE_MAX_BYTES=67108864
 
 WORKDIR /app
 

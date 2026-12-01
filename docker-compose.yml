@@ -13,6 +13,9 @@ services:
     environment:
       IMAGE_DIR: /data/samples
       DB_PATH: /data/db/progress.db
+      # Decoded-original cache cap in RGB pixel bytes (w*h*3 per image).
+      # Override on the host, e.g. IMAGE_CACHE_MAX_BYTES=1048576 docker compose up
+      IMAGE_CACHE_MAX_BYTES: ${IMAGE_CACHE_MAX_BYTES:-67108864}
     restart: unless-stopped
 
 volumes:

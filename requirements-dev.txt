@@ -1,0 +1,5 @@
+# Test / verification dependencies (the runtime image only needs
+# requirements.txt). Pinned to the versions exercised in this delivery.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
